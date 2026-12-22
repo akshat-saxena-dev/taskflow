@@ -28,6 +28,8 @@ function shutdown(code = 0, signal = "SIGTERM") {
     process.exit(exitCode);
   }
 
+    const gracePeriod = Number(process.env.SHUTDOWN_GRACE_PERIOD_MS) || 30000;
+
   const forceExit = setTimeout(() => {
     console.error("Graceful shutdown timed out.");
 
@@ -36,7 +38,7 @@ function shutdown(code = 0, signal = "SIGTERM") {
     }
 
     process.exit(exitCode || 1);
-  }, 15000);
+  }, gracePeriod + 10000);
 
   forceExit.unref();
 }
