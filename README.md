@@ -1,36 +1,29 @@
 # TaskFlow
 
-TaskFlow is a production-oriented distributed job processing platform
-built to explore reliable background execution, queue-based
-architecture, and failure handling.
+TaskFlow is a distributed job processing platform built to explore reliable background execution, queue-based architecture, and failure handling.
 
-Instead of executing expensive work directly inside an HTTP request,
-TaskFlow accepts a job through an API, persists it in PostgreSQL,
-records a transactional outbox event, dispatches that event to
-BullMQ/Redis, and lets independent workers process the job
-asynchronously.
+**Live demo:** https://taskflow-seven-silk.vercel.app/
+
+Instead of executing expensive work inside an HTTP request, TaskFlow accepts a job through an API, persists it in PostgreSQL, records a transactional outbox event, dispatches that event to BullMQ/Redis, and lets independent workers process the job asynchronously.
 
 ## Why this project exists
 
-The project focuses on the engineering problems that appear once a
-simple "API + database" application needs to handle:
+The project focuses on the problems that appear once a simple "API + database" application needs to handle:
 
--   asynchronous background work
--   retries and exponential backoff
--   duplicate client requests
--   process crashes
--   queue outages
--   worker/dispatcher restarts
--   rate limiting
--   queue backpressure
--   graceful shutdown
--   observability
--   horizontal worker scaling
--   production deployment
+- asynchronous background work
+- retries and exponential backoff
+- duplicate client requests
+- process crashes and queue outages
+- worker and dispatcher restarts
+- rate limiting and queue backpressure
+- graceful shutdown
+- observability
+- horizontal worker scaling
+- production deployment
 
 ## Architecture
 
-``` mermaid
+```mermaid
 flowchart TD
     B[Browser] --> F[React + Vite / Nginx]
     F --> A[Express API]
@@ -48,7 +41,7 @@ flowchart TD
 
 ### Job lifecycle
 
-``` text
+```text
 Client
   |
   | POST /api/v1/jobs
@@ -80,226 +73,127 @@ PostgreSQL
 Completed / Failed
 ```
 
-The key reliability property is that the job row and its outbox event
-are committed in the same PostgreSQL transaction. This prevents the
-classic failure where a database row exists but the queue message is
-lost.
+The job row and its outbox event are committed in the same PostgreSQL transaction. This prevents the failure where a database row exists but the queue message is lost.
 
 ## Core engineering features
 
 ### Transactional Outbox
 
-Job creation and the `job.dispatch` event are written atomically to
-PostgreSQL.
+Job creation and the `job.dispatch` event are written atomically to PostgreSQL.
 
-The dispatcher uses row locking with `FOR UPDATE SKIP LOCKED`, allowing
-multiple dispatcher instances to work without processing the same outbox
-row concurrently.
+The dispatcher uses `FOR UPDATE SKIP LOCKED`, allowing multiple dispatcher instances to work without processing the same outbox row concurrently.
 
-Existing waiting/delayed jobs can also be safely backfilled into the
-outbox.
+Existing waiting or delayed jobs can also be backfilled into the outbox.
 
 ### Idempotency
 
-`POST /api/v1/jobs` accepts an optional `Idempotency-Key`.
+`POST /api/v1/jobs` accepts an optional `Idempotency-Key`. Keys are scoped per user, with a unique constraint on `(user_id, idempotency_key)`.
 
-Keys are scoped per user.
-
-The database has a unique constraint on:
-
-``` text
-(user_id, idempotency_key)
-```
-
-A replay of the same request returns the existing job instead of
-creating and dispatching another one.
-
-A conflicting reuse with different job properties returns
-`409 Conflict`.
+A replay of the same request returns the existing job instead of creating and dispatching another one. Reusing a key with different job properties returns `409 Conflict`.
 
 ### Retries
 
-Jobs use BullMQ attempts and exponential backoff.
-
-The default configuration supports three attempts, with configurable:
-
-``` text
-JOB_ATTEMPTS
-JOB_BACKOFF_DELAY_MS
-```
-
-Temporary failures can therefore be retried without requiring the client
-to resubmit the job.
+Jobs use BullMQ attempts and exponential backoff. The default is three attempts, configurable with `JOB_ATTEMPTS` and `JOB_BACKOFF_DELAY_MS`.
 
 ### Worker crash recovery
 
-The dispatcher periodically reconciles stale active jobs.
+The dispatcher periodically reconciles stale active jobs. Recovery is lock-aware: an active BullMQ job with a valid lock is protected, while an abandoned job whose lock has expired can be re-enqueued.
 
-Recovery is lock-aware: an active BullMQ job with a valid lock is
-protected, while an abandoned job whose worker lock has expired can be
-recovered and re-enqueued.
-
-PostgreSQL tracks both cumulative attempts and attempts within the
-current recovery cycle.
+PostgreSQL tracks both cumulative attempts and attempts within the current recovery cycle.
 
 ### Rate limiting
 
 Job submission is protected by a Redis-backed per-user rate limiter.
 
-Default configuration:
-
-``` text
+```text
 JOB_SUBMISSION_RATE_LIMIT=60
 JOB_SUBMISSION_RATE_WINDOW_MS=60000
 ```
 
-The API returns `429` with rate-limit headers when the limit is
-exceeded.
+The API returns `429` with rate-limit headers when the limit is exceeded.
 
 ### Queue backpressure
 
-The API checks queue pressure before admitting new work.
+The API checks queue pressure before admitting new work, counting BullMQ waiting, active and delayed jobs plus pending, processing and retryable outbox events.
 
-Pressure includes BullMQ waiting/active/delayed work and
-pending/processing/retryable outbox work.
-
-Admission uses a PostgreSQL advisory lock to coordinate capacity
-decisions across API instances.
-
-When capacity is exceeded, the API returns:
-
-``` text
-503 QUEUE_BACKPRESSURE
-```
-
-with a retry hint.
+A PostgreSQL advisory lock coordinates capacity decisions across API instances. When capacity is exceeded, the API returns `503 QUEUE_BACKPRESSURE` with a retry hint.
 
 ### Graceful shutdown
 
-API, worker, and dispatcher processes handle `SIGINT`/`SIGTERM`.
-
-Workers stop accepting new work and drain active processing during the
-configured grace period.
-
-Default:
-
-``` text
-SHUTDOWN_GRACE_PERIOD_MS=30000
-```
+API, worker and dispatcher processes handle `SIGINT` and `SIGTERM`. Workers stop accepting new work and drain active processing during the grace period (`SHUTDOWN_GRACE_PERIOD_MS=30000` by default).
 
 ### Observability
 
-TaskFlow exposes:
+- `/health` and `/ready`
+- authenticated `/api/v1/metrics`
+- structured request, worker and dispatcher logs
+- queue statistics and outbox status
+- worker and Redis heartbeats
+- recovery, rate-limit and backpressure counters
 
--   `/health`
--   `/ready`
--   authenticated `/api/v1/metrics`
--   structured request logs
--   worker logs
--   dispatcher logs
--   queue statistics
--   worker heartbeat
--   Redis heartbeat
--   recovery counters
--   rate-limit/backpressure counters
--   outbox status
+## Deployment
 
 ### Docker
 
-The application is containerized as four runtime components:
+The application is containerized as four runtime components: frontend (Nginx), API, worker and dispatcher. Neon PostgreSQL and Upstash Redis are external managed services.
 
-``` text
-Frontend / Nginx
-API
-Worker
-Dispatcher
-```
-
-Neon PostgreSQL and Upstash Redis remain external managed services.
-
-The frontend uses a multi-stage build and unprivileged Nginx. The
-backend image is reused by the API, worker, and dispatcher.
+The frontend uses a multi-stage build and unprivileged Nginx. The API, worker and dispatcher share one backend image.
 
 ### CI/CD
 
-GitHub Actions provides CI and container publishing.
+GitHub Actions validates the application and publishes Docker images to GitHub Container Registry.
 
-The pipeline validates the application and publishes Docker images to
-GitHub Container Registry.
+### Railway
 
-### Production deployment
-
-TaskFlow is deployed on Railway as four services:
-
-``` text
-taskflow             -> API
-upbeat-motivation     -> Worker
-taskflow-dispatcher   -> Dispatcher
-taskflow-frontend     -> Frontend
-```
+| Service | Component |
+|---|---|
+| `taskflow` | API |
+| `upbeat-motivation` | Worker |
+| `taskflow-dispatcher` | Dispatcher |
+| `taskflow-frontend` | Frontend |
 
 The frontend Nginx proxies `/api/*` to the API service.
 
-Production infrastructure:
-
-``` text
-Railway
-├── Frontend
-├── API
-├── Worker
-└── Dispatcher
-
-External managed services
-├── Neon PostgreSQL
-└── Upstash Redis
-```
-
 ## Load testing
 
-A built-in load-test script was added under:
+Local benchmark using `server/scripts/load-test.mjs`: 500 jobs per run, median of 3 runs per setting.
 
-``` text
-server/scripts/load-test.mjs
+| Worker concurrency | End-to-end jobs/s | p50 | p95 | p99 |
+|---:|---:|---:|---:|---:|
+| 5 | 61.64 | 96 ms | 149 ms | 215 ms |
+| 10 | 59.77 | 101 ms | 167 ms | 201 ms |
+| 20 | 58.92 | 102 ms | 158 ms | 177 ms |
+
+Latencies are for job submission. End-to-end throughput is completed jobs divided by the time from first job creation to last completion, calculated from database timestamps. The script's own processing figure only times the period after submission, so it is not used here.
+
+All 9 runs (4,500 jobs) completed with no failures, retries or timeouts.
+
+**Setup:** Intel Core 5 120U, 16 GB RAM, Windows 11, Node 22; PostgreSQL 16 and Redis 7 in local Docker containers; one API, dispatcher and worker process; no-op jobs; 10 parallel submissions; `DISPATCHER_BATCH_SIZE=100` (default 20); 1000 ms poll interval; raised submission rate limit.
+
+Worker concurrency had no clear effect on throughput in this test. Jobs do almost no work, so submission and dispatch likely set the pace.
+
+## Testing
+
+Backend tests cover the core API, reliability, idempotency, outbox, recovery, rate limiting, backpressure and shutdown behavior.
+
+```text
+84 passed
+0 failed
+3 skipped
 ```
-
-The benchmark submits jobs and reports submission and processing
-throughput plus latency percentiles.
-
-Representative 500-job runs:
-
-  --------------------------------------------------------------------------------------
-         Worker     Jobs   Submission       Avg      P50      P95       P99   Processing
-    concurrency                 req/s   latency                               throughput
-  ------------- -------- ------------ --------- -------- -------- --------- ------------
-              5      500        40.87 242.99 ms   208.30   314.54   1114 ms 10.40 jobs/s
-                                                      ms       ms           
-
-             10      500        41.37 239.31 ms   200.27   393.15   1126.69 35.91 jobs/s
-                                                      ms       ms        ms 
-
-             20      500        39.17 253.78 ms   210.62   373.18   1250.72 59.67 jobs/s
-                                                      ms       ms        ms 
-  --------------------------------------------------------------------------------------
-
-All recorded runs completed 500/500 jobs without failures, retries, or
-timeouts.
-
-The observed processing throughput improved substantially as worker
-concurrency increased, while submission throughput remained constrained
-by API/database/queue admission overhead.
 
 ## Local development
 
 ### Prerequisites
 
--   Node.js
--   Docker Desktop
--   PostgreSQL-compatible database
--   Redis-compatible service
+- Node.js
+- Docker Desktop
+- PostgreSQL-compatible database
+- Redis-compatible service
 
 ### Main commands
 
-``` bash
+```bash
 npm run dev
 npm run server:dev
 npm run server:worker:dev
@@ -308,30 +202,15 @@ npm run server:dispatcher:dev
 
 ### Docker Compose
 
-``` bash
+```bash
 docker compose up --build
 ```
 
-The local Compose architecture runs the frontend, API, worker, and
-dispatcher together while using the configured external PostgreSQL and
-Redis services.
-
-## Testing
-
-Backend tests cover the core API, reliability, idempotency, outbox,
-recovery, rate limiting, backpressure, and shutdown behavior.
-
-The final validation reached:
-
-``` text
-84 passed
-0 failed
-3 skipped
-```
+Compose runs the frontend, API, worker and dispatcher together, using the configured external PostgreSQL and Redis services.
 
 ## Repository structure
 
-``` text
+```text
 taskFlow/
 ├── server/
 │   ├── src/
@@ -353,27 +232,14 @@ taskFlow/
 
 ## Engineering lessons
 
-The project is intentionally centered on failure modes rather than only
-feature development.
-
-The main lessons are:
-
-1.  A database write and a queue publish are not automatically atomic.
-2.  Idempotency must be enforced at the database boundary, not only in
-    application memory.
-3.  A worker being "running" does not guarantee that a job is still
-    being processed.
-4.  Queue pressure needs admission control before the system becomes
-    overloaded.
-5.  Graceful shutdown matters when jobs can run longer than an HTTP
-    request.
-6.  Production observability should expose dependency health and
-    operational state.
-7.  Increasing worker concurrency improves throughput only until another
-    part of the system becomes the bottleneck.
+1. A database write and a queue publish are not automatically atomic.
+2. Idempotency must be enforced at the database boundary, not only in application memory.
+3. A worker being "running" does not guarantee that a job is still being processed.
+4. Queue pressure needs admission control before the system becomes overloaded.
+5. Graceful shutdown matters when jobs can run longer than an HTTP request.
+6. Production observability should expose dependency health and operational state.
+7. Check what a benchmark timer actually measures. An earlier run appeared to show a large speedup from adding workers, but it timed only the work left after submission.
 
 ## Status
 
-TaskFlow is deployed and has been production-smoke-tested across its
-frontend, API, worker, dispatcher, PostgreSQL, Redis, authentication,
-queue processing, retries, idempotency, and reliability paths.
+TaskFlow is deployed and has been production-smoke-tested across its frontend, API, worker, dispatcher, PostgreSQL, Redis, authentication, queue processing, retries, idempotency and reliability paths.
