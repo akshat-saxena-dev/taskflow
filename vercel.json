@@ -1,0 +1,9 @@
+
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://taskflow-qphm.onrender.com/api/$1"
+    }
+  ]
+}
